@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+from statistics import median
 import sys
 from time import perf_counter
 
@@ -187,6 +188,11 @@ def fix_rotary_positions(model, context_length):
 
 
 def prepare_model(graph_precision="fp32", int4_lm_head=False, gpu_ir=False):
+    destination, _ = _prepare_model(graph_precision, int4_lm_head, gpu_ir=gpu_ir)
+    return destination
+
+
+def _prepare_model(graph_precision="fp32", int4_lm_head=False, gpu_ir=False) -> tuple[Path, str]:
     if graph_precision not in ("fp16", "fp32"):
         raise ValueError("graph_precision must be fp16 or fp32")
     destination = DESTINATION if graph_precision == "fp32" else ROOT / "models/plamo-genai-fp16-int4"
@@ -200,7 +206,7 @@ def prepare_model(graph_precision="fp32", int4_lm_head=False, gpu_ir=False):
         saved = json.loads(marker.read_text(encoding="utf-8"))
         if (saved.get("adapter_version") == 4 and saved.get("graph_precision") == precision_name
                 and saved.get("int4_lm_head", False) == int4_lm_head):
-            return destination
+            return destination, "reused"
     metadata_path = SOURCE / "plamo_openvino.json"
     if not metadata_path.is_file():
         raise FileNotFoundError(
@@ -268,7 +274,7 @@ def prepare_model(graph_precision="fp32", int4_lm_head=False, gpu_ir=False):
                                  "removed_output_slices": removed,
                                  "int4_lm_head": int4_lm_head, "lm_head_quantization": head_quantization,
                                  "native_tokenizer_checks": matches}, indent=2), encoding="utf-8")
-    return destination
+    return destination, "created"
 
 
 def main(argv=None):
@@ -280,6 +286,8 @@ def main(argv=None):
     parser.add_argument("--device", type=str.upper, default="NPU", help="CPU / GPU / GPU.0 / NPU（既定NPU）")
     parser.add_argument("--gpu-ir", action="store_true", help="GPU向けにRoPE位置列を固定したIRを作成・使用")
     parser.add_argument("--max-new-tokens", type=positive, default=256)
+    parser.add_argument("--warmup-runs", type=positive, default=2, help="計測前のウォームアップ回数（既定2）")
+    parser.add_argument("--runs", type=positive, default=5, help="本計測の回数（既定5）")
     parser.add_argument("--graph-precision", choices=["fp16", "fp32"], default="fp32",
                         help="演算グラフの型（主要重みはINT4のまま、既定fp32）")
     parser.add_argument("--int4-lm-head", action="store_true",
@@ -300,10 +308,12 @@ def main(argv=None):
     if args.device not in available and not any(d.startswith(args.device + ".") for d in available):
         parser.error(f"デバイス {args.device} は利用できません。利用可能: {', '.join(available)}")
     try:
-        destination = prepare_model(args.graph_precision, args.int4_lm_head, gpu_ir=args.gpu_ir)
+        destination, ir_preparation = _prepare_model(args.graph_precision, args.int4_lm_head, gpu_ir=args.gpu_ir)
     except FileNotFoundError as exc:
         print(f"モデルの準備に失敗しました: {exc}", file=sys.stderr)
         return 1
+    ir_message = "既存の IR を再利用" if ir_preparation == "reused" else "IR を新規作成"
+    print(f"GenAI 用 IR [{ir_preparation}] {ir_message} ({destination})", file=sys.stderr, flush=True)
     tokenizer = AutoTokenizer.from_pretrained(SOURCE, trust_remote_code=True, local_files_only=True)
     prompt = build_prompt(args.text, "ja", "en")
     encoded = tokenizer(prompt, return_tensors="np")
@@ -324,30 +334,50 @@ def main(argv=None):
     initialization_seconds = perf_counter() - started
     generation = {"max_new_tokens": args.max_new_tokens, "do_sample": False,
                   "eos_token_id": 2, "stop_token_ids": {1, 2, 16}}
-    print("ウォームアップ中 ...", file=sys.stderr, flush=True)
+    print(f"ウォームアップ中（{args.warmup_runs} 回）...", file=sys.stderr, flush=True)
     warmup_started = perf_counter()
-    pipe.generate(inputs, **generation)
+    for _ in range(args.warmup_runs):
+        pipe.generate(inputs, **generation)
     warmup_seconds = perf_counter() - warmup_started
-    print(f"ウォームアップ完了 ({warmup_seconds:.1f} 秒)。翻訳を計測中 ...",
+    print(f"ウォームアップ完了 ({warmup_seconds:.1f} 秒)。翻訳を計測中（{args.runs} 回）...",
           file=sys.stderr, flush=True)
-    result = pipe.generate(inputs, **generation)
-    output_text = tokenizer.decode(result.tokens[0], skip_special_tokens=True)
+    results = [pipe.generate(inputs, **generation) for _ in range(args.runs)]
+    first_result = results[0]
+    output_text = tokenizer.decode(first_result.tokens[0], skip_special_tokens=True)
     print(output_text)
-    metrics = result.perf_metrics
+    samples = []
+    for index, result in enumerate(results, start=1):
+        metrics = result.perf_metrics
+        samples.append({
+            "run": index,
+            "generated_tokens": metrics.get_num_generated_tokens(),
+            "ttft_seconds": metrics.get_ttft().mean / 1000,
+            "decode_tokens_per_second": metrics.get_throughput().mean,
+            "generation_seconds": metrics.get_generate_duration().mean / 1000,
+            "finish_reasons": [str(reason) for reason in result.finish_reasons],
+        })
+    summary = {}
+    for name in ("ttft_seconds", "decode_tokens_per_second", "generation_seconds"):
+        values = [sample[name] for sample in samples]
+        summary[name] = {"median": median(values), "min": min(values), "max": max(values)}
+    outputs_identical = all(result.tokens == first_result.tokens for result in results[1:])
+    if not outputs_identical:
+        print("計測間で生成トークン列が異なりました。各回の生成トークン数と終了理由を確認してください。",
+              file=sys.stderr)
     report = {
         "model_dir": str(destination), "device": args.device,
+        "ir_preparation": ir_preparation,
         "device_name": core.get_property(args.device, "FULL_DEVICE_NAME"), "pipeline": "OpenVINO GenAI LLMPipeline",
         "weight_format": "int4", "graph_precision": "float16" if args.graph_precision == "fp16" else "float32", "adapter_version": 4,
         "lm_head_precision": "int4" if args.int4_lm_head else "int8",
         "openvino": ov.__version__, "openvino_genai": genai.__version__,
         "pipeline_config": config, "max_new_tokens": args.max_new_tokens,
-        "initialization_seconds": initialization_seconds, "warmup_runs": 1, "measured_runs": 1,
+        "initialization_seconds": initialization_seconds, "warmup_runs": args.warmup_runs,
+        "warmup_seconds": warmup_seconds, "measured_runs": args.runs,
         "input_text": args.text, "input_tokens": tokens, "output_text": output_text,
-        "generated_tokens": metrics.get_num_generated_tokens(),
-        "ttft_seconds": metrics.get_ttft().mean / 1000,
-        "decode_tokens_per_second": metrics.get_throughput().mean,
-        "generation_seconds": metrics.get_generate_duration().mean / 1000,
-        "finish_reasons": [str(reason) for reason in result.finish_reasons],
+        "generated_tokens": samples[0]["generated_tokens"], "finish_reasons": samples[0]["finish_reasons"],
+        **{name: stats["median"] for name, stats in summary.items()},
+        "summary": summary, "runs": samples, "outputs_identical": outputs_identical,
         "tokenizer": "Official Python tokenizer; tokenization/detokenization excluded from GenAI timings",
     }
     now = datetime.now(timezone(timedelta(hours=9)))
@@ -358,12 +388,18 @@ def main(argv=None):
 
         # Release the inference pipeline before importing its large cache artifact.
         del pipe
-        report["warmup_seconds"] = warmup_seconds
-        report["generation_breakdown"] = generation_breakdown(metrics)
+        median_generation = report["generation_seconds"]
+        representative = min(samples, key=lambda sample: abs(sample["generation_seconds"] - median_generation))
+        report["generation_breakdown_run"] = representative["run"]
+        report["generation_breakdown"] = generation_breakdown(results[representative["run"] - 1].perf_metrics)
         report["compiled_graphs"] = runtime_graphs(args.profile_dir, args.device)
     output.parent.mkdir(exist_ok=True)
     output.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"TTFT: {report['ttft_seconds']:.3f} s | Decode: {report['decode_tokens_per_second']:.3f} tokens/s", file=sys.stderr)
+    ttft = summary["ttft_seconds"]
+    decode = summary["decode_tokens_per_second"]
+    print(f"TTFT: {ttft['median']:.3f} s ({ttft['min']:.3f}–{ttft['max']:.3f}) | "
+          f"Decode: {decode['median']:.3f} tokens/s ({decode['min']:.3f}–{decode['max']:.3f}) "
+          f"[中央値と範囲、{args.runs} 回]", file=sys.stderr)
     print(f"Saved: {output}", file=sys.stderr)
     return 0
 

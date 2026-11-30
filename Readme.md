@@ -88,8 +88,8 @@ uv run python -X utf8 -m plamo3.plamo_genai --device GPU --gpu-ir
 ```
 
 初回はNPU用INT4モデルからGenAI用のstateful IRを作成し、以降は再利用します。
-ウォームアップ1回＋本測定1回を行い、訳文・TTFT・Decode速度を表示します。
-結果は `plamo3/baselines/plamo3-genai-<device>-*.json` に保存します。
+同じ入力でウォームアップ2回と本計測5回を行い、訳文と、TTFT・Decode速度の中央値と範囲を表示します。回数は `--warmup-runs` と `--runs` で変更できます。
+結果は `plamo3/baselines/plamo3-genai-<device>-*.json` に保存します。既存の時間・速度フィールドには本計測の中央値を、`runs` には各回の値を、`summary` には中央値・最小値・最大値を記録します。
 CPU・GPUでも上の変換手順と同じモデルを使います。NPU専用のコンパイル設定はNPU指定時だけ適用します。
 
 既定はFP32の演算グラフで、主要重みはINT4です。生成上限は `--max-new-tokens`（既定256）で変更できます。
@@ -173,8 +173,8 @@ foreach ($device in 'GPU', 'NPU', 'CPU') {
 }
 ```
 
-`report.json` の `initialization_seconds` はパイプライン初期化（キャッシュ書き出しを含む）、`warmup_seconds` はウォームアップ1回の実時間です。
-本測定の内訳は `generation_breakdown` にミリ秒で記録します。生成全体から推論とサンプリングを引いた差分が `residual_ms` です。初回推論と2回目以降の推論は `inference_ms` の内数です。各推論・サンプリングステップの配列も保存します。
+`report.json` の `initialization_seconds` はパイプライン初期化（キャッシュ書き出しを含む）、`warmup_seconds` はウォームアップ全体の実時間です。
+本計測のうち、生成時間が中央値に最も近い回の番号を `generation_breakdown_run` に、その回の内訳を `generation_breakdown` にミリ秒で記録します。生成全体から推論とサンプリングを引いた差分が `residual_ms` です。初回推論と2回目以降の推論は `inference_ms` の内数です。各推論・サンプリングステップの配列も保存します。
 
 `compiled_graphs` は、その実行でGenAIが作ったコンパイルキャッシュを指します。読み戻したデバイスが実行グラフを公開すれば、ノードと接続を含む `*-runtime.xml` を保存します。XML内の実行時間は本測定のノード別時間には使えません。OpenVINO 2026.4.1のNPU用LLMプラグインではグラフ取得が未実装のため、コンパイル済みblobと、内部のELFプログラムに格納されたタスクセクションの名前・バイト数を記録します。
 

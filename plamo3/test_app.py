@@ -28,39 +28,68 @@ class AppTest(unittest.TestCase):
         import numpy as np
         from . import plamo_genai
 
-        with tempfile.TemporaryDirectory() as directory, patch.object(plamo_genai, "ROOT", Path(directory)), patch.object(plamo_genai, "prepare_model") as prepare, patch("transformers.AutoTokenizer.from_pretrained") as tokenizer, patch("openvino_genai.LLMPipeline") as pipeline, patch("openvino.Core") as core, patch("sys.stdout", new_callable=io.StringIO), patch("sys.stderr", new_callable=io.StringIO):
+        with tempfile.TemporaryDirectory() as directory, patch.object(plamo_genai, "ROOT", Path(directory)), patch.object(plamo_genai, "_prepare_model") as prepare, patch("transformers.AutoTokenizer.from_pretrained") as tokenizer, patch("openvino_genai.LLMPipeline") as pipeline, patch("openvino.Core") as core, patch("sys.stdout", new_callable=io.StringIO) as stdout, patch("sys.stderr", new_callable=io.StringIO) as stderr:
             core.return_value.available_devices = ["CPU", "GPU.0", "GPU.1", "NPU"]
             core.return_value.get_property.return_value = "Test device"
-            prepare.return_value = Path(directory) / "model"
             tokenizer.return_value.return_value = {"input_ids": np.array([[1, 5, 6]], np.int64),
                                                    "attention_mask": np.ones((1, 3), np.int64)}
             tokenizer.return_value.decode.return_value = "Translation"
-            result = pipeline.return_value.generate.return_value
-            result.tokens = [[7, 2]]
-            result.finish_reasons = ["STOP"]
-            metrics = result.perf_metrics
-            metrics.get_num_generated_tokens.return_value = 2
-            metrics.get_ttft.return_value.mean = 100.0
-            metrics.get_throughput.return_value.mean = 20.0
-            metrics.get_generate_duration.return_value.mean = 200.0
-            for device in ("NPU", "CPU", "GPU", "GPU.1"):
+            generate = pipeline.return_value.generate
+            for device, ir_preparation in (("NPU", "reused"), ("CPU", "created"), ("GPU", "reused"), ("GPU.1", "reused")):
                 with self.subTest(device=device):
+                    prepare.return_value = Path(directory) / "model", ir_preparation
                     argv = [] if device == "NPU" else ["--device", device.lower()]
+                    warmups, runs = 2, 5
+                    if device == "CPU":
+                        warmups, runs = 1, 3
+                        argv += ["--warmup-runs", "1", "--runs", "3"]
+                    measured = []
+                    for run in range(1, runs + 1):
+                        result = Mock(tokens=[[7, 2]], finish_reasons=["STOP"])
+                        metrics = result.perf_metrics
+                        metrics.get_num_generated_tokens.return_value = 2
+                        metrics.get_ttft.return_value.mean = 100.0 * run
+                        metrics.get_throughput.return_value.mean = 20.0 * run
+                        metrics.get_generate_duration.return_value.mean = 200.0 * run
+                        measured.append(result)
+                    if device == "CPU":
+                        measured[-1].tokens = [[8, 2]]
+                    generate.reset_mock()
+                    generate.side_effect = [None] * warmups + measured
+                    stdout_start = stdout.tell()
+                    stderr_start = stderr.tell()
                     self.assertEqual(plamo_genai.main(argv), 0)
+                    self.assertEqual(stdout.getvalue()[stdout_start:], "Translation\n")
+                    log = stderr.getvalue()[stderr_start:]
+                    self.assertIn(f"GenAI 用 IR [{ir_preparation}]", log)
+                    self.assertIn("中央値と範囲", log)
+                    self.assertEqual("生成トークン列が異なりました" in log, device == "CPU")
                     self.assertEqual(pipeline.call_args.args[1], device)
                     expected = {"MAX_PROMPT_LEN": 32, "MIN_RESPONSE_LEN": 256, "GENERATE_HINT": "BEST_PERF"} if device == "NPU" else {}
                     self.assertEqual(pipeline.call_args.kwargs, expected)
                     report = json.loads(next((Path(directory) / "baselines").glob(f"plamo3-genai-{device.lower()}-*.json")).read_text(encoding="utf-8"))
                     self.assertEqual(report["device"], device)
+                    self.assertEqual(report["ir_preparation"], ir_preparation)
                     self.assertEqual(report["device_name"], "Test device")
                     self.assertEqual(report["output_text"], "Translation")
-                    pipeline.return_value.generate.assert_called_with(unittest.mock.ANY, max_new_tokens=256,
+                    self.assertEqual(report["warmup_runs"], warmups)
+                    self.assertEqual(report["measured_runs"], runs)
+                    self.assertEqual(report["outputs_identical"], device != "CPU")
+                    self.assertEqual([sample["run"] for sample in report["runs"]], list(range(1, runs + 1)))
+                    self.assertEqual(report["ttft_seconds"], 0.3 if runs == 5 else 0.2)
+                    self.assertEqual(report["summary"]["ttft_seconds"],
+                                     {"median": report["ttft_seconds"], "min": 0.1, "max": runs / 10})
+                    self.assertEqual(report["decode_tokens_per_second"], 60.0 if runs == 5 else 40.0)
+                    self.assertEqual(report["generation_seconds"], 0.6 if runs == 5 else 0.4)
+                    self.assertEqual(generate.call_count, warmups + runs)
+                    self.assertTrue(all(call.args[0] is generate.call_args.args[0] for call in generate.call_args_list))
+                    generate.assert_called_with(unittest.mock.ANY, max_new_tokens=256,
                         do_sample=False, eos_token_id=2, stop_token_ids={1, 2, 16})
 
     def test_genai_missing_device_does_not_prepare_model(self):
         from . import plamo_genai
 
-        with patch("openvino.Core") as core, patch.object(plamo_genai, "prepare_model") as prepare, patch("sys.stderr", new_callable=io.StringIO):
+        with patch("openvino.Core") as core, patch.object(plamo_genai, "_prepare_model") as prepare, patch("sys.stderr", new_callable=io.StringIO):
             core.return_value.available_devices = ["CPU"]
             with self.assertRaises(SystemExit) as error:
                 plamo_genai.main(["--device", "GPU"])
@@ -107,6 +136,7 @@ class AppTest(unittest.TestCase):
                     "int4_lm_head": path == head}), encoding="utf-8")
             with patch.object(plamo_genai, "ROOT", root), patch.object(plamo_genai, "DESTINATION", fp32):
                 self.assertEqual(plamo_genai.prepare_model("fp16"), fp16)
+                self.assertEqual(plamo_genai._prepare_model("fp16"), (fp16, "reused"))
                 self.assertEqual(plamo_genai.prepare_model("fp32"), fp32)
                 self.assertEqual(plamo_genai.prepare_model("fp32", True), head)
                 with self.assertRaises(ValueError):

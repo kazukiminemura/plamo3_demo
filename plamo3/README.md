@@ -128,7 +128,7 @@ FP16モードの実機確認（ウォームアップ後1回）はTTFT 0.332秒�
 
 初回は既存の `plamo3/models/plamo-npu-rotated-cw-int4` の重みを使い、GenAI用のstateful IRを `plamo3/models/plamo-genai-int4` に作成します。
 入力のトークン化・出力の復号には公式Pythonトークナイザーを使い、生成ループとKVキャッシュ管理はGenAIの `LLMPipeline` に任せます。
-既定の240文字を日英翻訳し、ウォームアップ1回＋本測定1回の結果を `plamo3/baselines/plamo3-genai-npu-*.json` に保存します。
+同じ入力で既定ではウォームアップ2回と本計測5回を行い、各回の値と中央値・最小値・最大値を `plamo3/baselines/plamo3-genai-npu-*.json` に保存します。回数は `--warmup-runs` と `--runs` で変更できます。
 生成上限は `--max-new-tokens`（既定256）です。入力と生成上限の合計は、このIRでは2048トークン以内に収めます。
 GenAIの計測値はPython側のトークン化・復号時間を含みません。
 
