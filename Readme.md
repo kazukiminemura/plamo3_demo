@@ -161,6 +161,25 @@ Test-Path plamo3/models/plamo-npu-rotated-cw-int4/openvino_model.bin
 
 ## テストとベンチマーク
 
+### GenAIのコンパイル結果と生成時間を調べる
+
+同じモデル・既定文を各デバイスで順番に実行する例です。プロファイルごとに新しいディレクトリを使います。コンパイル済みモデルの保存に各デバイスで数GB必要です。
+
+```powershell
+$run = Get-Date -Format yyyyMMdd-HHmmss
+foreach ($device in 'GPU', 'NPU', 'CPU') {
+    uv run python -X utf8 -m plamo3.plamo_genai --device $device --profile-dir "plamo3/models/profiles/$run-$device"
+    if ($LASTEXITCODE -ne 0) { break }
+}
+```
+
+`report.json` の `initialization_seconds` はパイプライン初期化（キャッシュ書き出しを含む）、`warmup_seconds` はウォームアップ1回の実時間です。
+本測定の内訳は `generation_breakdown` にミリ秒で記録します。生成全体から推論とサンプリングを引いた差分が `residual_ms` です。初回推論と2回目以降の推論は `inference_ms` の内数です。各推論・サンプリングステップの配列も保存します。
+
+`compiled_graphs` は、その実行でGenAIが作ったコンパイルキャッシュを指します。読み戻したデバイスが実行グラフを公開すれば、ノードと接続を含む `*-runtime.xml` を保存します。XML内の実行時間は本測定のノード別時間には使えません。OpenVINO 2026.4.1のNPU用LLMプラグインではグラフ取得が未実装のため、コンパイル済みblobと、内部のELFプログラムに格納されたタスクセクションの名前・バイト数を記録します。
+
+### テストを実行する
+
 ```powershell
 uv run python -X utf8 -m unittest -v
 uv run python -X utf8 -m plamo3.benchmark_genai --runs 3 --validate --output plamo3/baselines/genai-measured.json

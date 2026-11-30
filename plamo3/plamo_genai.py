@@ -284,6 +284,7 @@ def main(argv=None):
                         help="演算グラフの型（主要重みはINT4のまま、既定fp32）")
     parser.add_argument("--int4-lm-head", action="store_true",
                         help="出力層もINT4に再量子化（訳文が変わる可能性あり）")
+    parser.add_argument("--profile-dir", type=Path, help="新規ディレクトリに実行時のコンパイルキャッシュと時間内訳を保存")
     args = parser.parse_args(argv)
     if args.gpu_ir and args.device.split(".")[0] != "GPU":
         parser.error("--gpu-ir には --device GPU を指定してください")
@@ -313,6 +314,10 @@ def main(argv=None):
     inputs = genai.TokenizedInputs(ov.Tensor(encoded["input_ids"]), ov.Tensor(encoded["attention_mask"]))
     config = ({"MAX_PROMPT_LEN": prompt_length, "MIN_RESPONSE_LEN": args.max_new_tokens,
                "GENERATE_HINT": "BEST_PERF"} if args.device.split(".")[0] == "NPU" else {})
+    if args.profile_dir:
+        args.profile_dir = args.profile_dir.resolve()
+        args.profile_dir.mkdir(parents=True, exist_ok=False)
+        config.update(CACHE_DIR=str(args.profile_dir / "compiled"), CACHE_MODE="OPTIMIZE_SPEED")
     print(f"PLaMo 3 INT4 / {args.graph_precision}グラフをGenAIの{args.device}パイプラインでコンパイル中 ...", file=sys.stderr, flush=True)
     started = perf_counter()
     pipe = genai.LLMPipeline(destination, args.device, **config)
@@ -322,7 +327,8 @@ def main(argv=None):
     print("ウォームアップ中 ...", file=sys.stderr, flush=True)
     warmup_started = perf_counter()
     pipe.generate(inputs, **generation)
-    print(f"ウォームアップ完了 ({perf_counter() - warmup_started:.1f} 秒)。翻訳を計測中 ...",
+    warmup_seconds = perf_counter() - warmup_started
+    print(f"ウォームアップ完了 ({warmup_seconds:.1f} 秒)。翻訳を計測中 ...",
           file=sys.stderr, flush=True)
     result = pipe.generate(inputs, **generation)
     output_text = tokenizer.decode(result.tokens[0], skip_special_tokens=True)
@@ -346,6 +352,15 @@ def main(argv=None):
     }
     now = datetime.now(timezone(timedelta(hours=9)))
     output = ROOT / "baselines" / f"plamo3-genai-{args.device.lower()}-{now:%Y%m%dT%H%M%S%z}.json"
+    if args.profile_dir:
+        output = args.profile_dir / "report.json"
+        from .genai_profile import generation_breakdown, runtime_graphs
+
+        # Release the inference pipeline before importing its large cache artifact.
+        del pipe
+        report["warmup_seconds"] = warmup_seconds
+        report["generation_breakdown"] = generation_breakdown(metrics)
+        report["compiled_graphs"] = runtime_graphs(args.profile_dir, args.device)
     output.parent.mkdir(exist_ok=True)
     output.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"TTFT: {report['ttft_seconds']:.3f} s | Decode: {report['decode_tokens_per_second']:.3f} tokens/s", file=sys.stderr)
