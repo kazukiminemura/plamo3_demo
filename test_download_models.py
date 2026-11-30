@@ -34,7 +34,7 @@ class DownloadModelsTest(unittest.TestCase):
 
     def test_all_uses_inference_and_export_locations(self):
         with patch("huggingface_hub.snapshot_download") as download, patch("sys.stdout", new_callable=io.StringIO):
-            self.assertEqual(downloader.main([]), 0)
+            self.assertEqual(downloader.main(["all"]), 0)
         self.assertEqual(download.call_count, 2)
         plamo, gemma = download.call_args_list
         self.assertEqual(plamo.args, (downloader.PLAMO_ID,))
@@ -47,7 +47,8 @@ class DownloadModelsTest(unittest.TestCase):
 
     def test_single_model_and_retry(self):
         with patch("huggingface_hub.snapshot_download") as download, patch("sys.stdout", new_callable=io.StringIO):
-            self.assertEqual(downloader.main(["plamo3"]), 0)
+            self.assertEqual(downloader.main([]), 0)
+            self.assertEqual(download.call_args.args, ("pfnet/plamo-3-translate-8b",))
             self.assertEqual(downloader.main(["plamo3"]), 0)
         self.assertEqual(download.call_count, 2)
         self.assertEqual(download.call_args_list[0], download.call_args_list[1])

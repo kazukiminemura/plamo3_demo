@@ -12,8 +12,8 @@ PLAMO_DIR = SOURCE_ROOT / PLAMO_REVISION
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="PLaMo 3・Gemmaのモデルをダウンロード（変換・推論なし）")
-    parser.add_argument("model", nargs="?", choices=("all", "plamo3", "gemma"), default="all",
-                        help="取得するモデル（既定: all）")
+    parser.add_argument("model", nargs="?", choices=("all", "plamo3", "gemma"), default="plamo3",
+                        help=f"取得するモデル（既定: {PLAMO_ID}）")
     args = parser.parse_args(argv)
 
     os.environ.setdefault("HF_HUB_DISABLE_XET", "1")

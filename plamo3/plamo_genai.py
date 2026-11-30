@@ -3,6 +3,7 @@
 import argparse
 from datetime import datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -165,13 +166,35 @@ def quantize_lm_head(model):
             "max_weight_absolute_error": max_error}
 
 
-def prepare_model(graph_precision="fp32", int4_lm_head=False):
+def fix_rotary_positions(model, context_length):
+    """Use a fixed RoPE position range so GPU compilation can fold the rotary table."""
+    import numpy as np
+    from openvino import opset13 as ops
+
+    for node in model.get_ordered_ops():
+        if node.get_type_name() != "Convert" or node.input_value(0).get_node().get_type_name() != "Range":
+            continue
+        targets = [t for t in node.output(0).get_target_inputs() if t.get_node().get_type_name() == "Einsum"]
+        if targets:
+            start, _, step = node.input_value(0).get_node().input_values()
+            if any(port.get_node().get_type_name() != "Constant" or port.get_node().get_data().item() != expected
+                   for port, expected in ((start, 0), (step, 1))):
+                raise ValueError("RoPEの位置列は0始まり・1刻みである必要があります。")
+            positions = ops.constant(np.arange(context_length, dtype=node.get_output_element_type(0).to_dtype()))
+            for target in targets:
+                target.replace_source_output(positions.output(0))
+    model.validate_nodes_and_infer_types()
+
+
+def prepare_model(graph_precision="fp32", int4_lm_head=False, gpu_ir=False):
     if graph_precision not in ("fp16", "fp32"):
         raise ValueError("graph_precision must be fp16 or fp32")
     destination = DESTINATION if graph_precision == "fp32" else ROOT / "models/plamo-genai-fp16-int4"
     if int4_lm_head:
         destination = ROOT / "models" / ("plamo-genai-head-int4" if graph_precision == "fp32" else "plamo-genai-fp16-head-int4")
     precision_name = "float32" if graph_precision == "fp32" else "float16"
+    if gpu_ir:
+        destination = destination.with_name(destination.name + "-gpu")
     marker = destination / "plamo_genai.json"
     if marker.is_file():
         saved = json.loads(marker.read_text(encoding="utf-8"))
@@ -237,6 +260,8 @@ def prepare_model(graph_precision="fp32", int4_lm_head=False):
     model = make_stateful(model)
     removed = remove_redundant_output_slice(model)
     head_quantization = quantize_lm_head(model) if int4_lm_head else None
+    if gpu_ir:
+        fix_rotary_positions(model, metadata["context_length"])
     ov.save_model(model, destination / "openvino_model.xml", compress_to_fp16=False)
     marker.write_text(json.dumps({**metadata, "adapter_version": 4, "stateful": True, "tokenization": "official_python",
                                  "graph_precision": precision_name, "promoted_nodes": promoted,
@@ -253,12 +278,18 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="PLaMo 3 INT4をOpenVINO GenAIでCPU・GPU・NPU推論")
     parser.add_argument("text", nargs="?", default=DEFAULT_TEXT)
     parser.add_argument("--device", type=str.upper, default="NPU", help="CPU / GPU / GPU.0 / NPU（既定NPU）")
+    parser.add_argument("--gpu-ir", action="store_true", help="GPU向けにRoPE位置列を固定したIRを作成・使用")
     parser.add_argument("--max-new-tokens", type=positive, default=256)
     parser.add_argument("--graph-precision", choices=["fp16", "fp32"], default="fp32",
                         help="演算グラフの型（主要重みはINT4のまま、既定fp32）")
     parser.add_argument("--int4-lm-head", action="store_true",
                         help="出力層もINT4に再量子化（訳文が変わる可能性あり）")
     args = parser.parse_args(argv)
+    if args.gpu_ir and args.device.split(".")[0] != "GPU":
+        parser.error("--gpu-ir には --device GPU を指定してください")
+    if args.device.split(".")[0] == "GPU":
+        # Growing KV lengths need many shape-specific GPU kernel implementations.
+        os.environ.setdefault("OV_GPU_IMPLS_CACHE_CAPACITY", "32768")
     import openvino as ov
     import openvino_genai as genai
     from transformers import AutoTokenizer
@@ -268,7 +299,7 @@ def main(argv=None):
     if args.device not in available and not any(d.startswith(args.device + ".") for d in available):
         parser.error(f"デバイス {args.device} は利用できません。利用可能: {', '.join(available)}")
     try:
-        destination = prepare_model(args.graph_precision, args.int4_lm_head)
+        destination = prepare_model(args.graph_precision, args.int4_lm_head, gpu_ir=args.gpu_ir)
     except FileNotFoundError as exc:
         print(f"モデルの準備に失敗しました: {exc}", file=sys.stderr)
         return 1
@@ -289,7 +320,10 @@ def main(argv=None):
     generation = {"max_new_tokens": args.max_new_tokens, "do_sample": False,
                   "eos_token_id": 2, "stop_token_ids": {1, 2, 16}}
     print("ウォームアップ中 ...", file=sys.stderr, flush=True)
+    warmup_started = perf_counter()
     pipe.generate(inputs, **generation)
+    print(f"ウォームアップ完了 ({perf_counter() - warmup_started:.1f} 秒)。翻訳を計測中 ...",
+          file=sys.stderr, flush=True)
     result = pipe.generate(inputs, **generation)
     output_text = tokenizer.decode(result.tokens[0], skip_special_tokens=True)
     print(output_text)

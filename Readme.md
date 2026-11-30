@@ -31,14 +31,14 @@ uv run hf auth whoami
 使うモデルのコマンドを実行します。ダウンロードだけを行い、変換・推論は開始しません。
 
 ```powershell
-# PLaMoだけ
-uv run python -X utf8 download_models.py plamo3
+# 既定: pfnet/plamo-3-translate-8b
+uv run python -X utf8 download_models.py
 
 # Gemmaだけ
 uv run python -X utf8 download_models.py gemma
 
 # 両方
-uv run python -X utf8 download_models.py
+uv run python -X utf8 download_models.py all
 ```
 
 完了時に `Downloaded: ...` と保存先が表示されます。中断した場合は同じコマンドで再実行してください。取得済みファイルを再利用します。
@@ -82,6 +82,9 @@ uv run python -X utf8 -m plamo3.plamo_genai "会議は来週の月曜日に変�
 # 同じGenAIモデルをCPUまたはGPUで実行
 uv run python -X utf8 -m plamo3.plamo_genai --device CPU
 uv run python -X utf8 -m plamo3.plamo_genai --device GPU
+
+# GPU向けIRを作成して実行（2回目以降は再利用）
+uv run python -X utf8 -m plamo3.plamo_genai --device GPU --gpu-ir
 ```
 
 初回はNPU用INT4モデルからGenAI用のstateful IRを作成し、以降は再利用します。
@@ -135,6 +138,7 @@ uv run python -X utf8 -m gemma.gemma_npu --device GPU
 | PLaMo元モデル | `plamo3/models/.source/<revision>/` | ダウンロード → `export` |
 | PLaMo NPU用INT4 | `plamo3/models/plamo-npu-rotated-cw-int4/` | 上記の `export` → GenAI変換・NPU翻訳CLI |
 | PLaMo GenAI・FP32 | `plamo3/models/plamo-genai-int4/` | GenAIの既定設定で自動作成・使用 |
+| PLaMo GenAI・GPU向けFP32 | `plamo3/models/plamo-genai-int4-gpu/` | `--device GPU --gpu-ir` でRoPEの位置列を固定 |
 | PLaMo GenAI・FP16 | `plamo3/models/plamo-genai-fp16-int4/` | `--graph-precision fp16` |
 | PLaMo GenAI・出力層INT4 | `plamo3/models/plamo-genai-head-int4/` | `--int4-lm-head`（FP32） |
 | PLaMo GenAI・FP16＋出力層INT4 | `plamo3/models/plamo-genai-fp16-head-int4/` | 上の2オプションを併用 |
